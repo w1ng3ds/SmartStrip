@@ -1,5 +1,5 @@
 smartstrip.js text/javascript
-// SmartStrip 0.1.0 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
+// SmartStrip 0.1.1 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
 // Upstream blob SHA: 4d1cd129a4d9efbcf4b395cc5d16a0e4c022a13d
 // https://github.com/ryanbr/TwitchAdSolutions/blob/master/vaft/vaft-ublock-origin.js
 // MIT License
@@ -62,7 +62,7 @@ smartstrip.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 227;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[SmartStrip] 0.1.0 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
+    console.log('[SmartStrip] 0.1.1 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -5104,8 +5104,30 @@ smartstrip.js text/javascript
             }
         }
     }
+    // Native Twitch notices are separate from the removed SmartStrip banner.
+    // Only hide specific notice elements: never hide the video or its overlay root.
+    function installSmartStripNoticeStyle() {
+        if (document.getElementById('smartstrip-native-ad-notices')) return;
+        const parent = document.head || document.documentElement;
+        if (!parent) return;
+        const style = document.createElement('style');
+        style.id = 'smartstrip-native-ad-notices';
+        style.textContent = [
+            '[data-test-selector="ad-banner-default-text"]',
+            '[data-test-selector="ad-banner-default-text-container"]',
+            '[data-a-target="video-ad-label"]',
+            '[data-a-target="video-ad-countdown"]',
+            '.tas-adblock-overlay'
+        ].join(',') + '{display:none!important}';
+        parent.appendChild(style);
+    }
     function updateAdblockBanner(data) {
         isActivelyStrippingAds = !!data.isStrippingAdSegments;
+        // Restore the cache initialization lost when the custom banner was removed.
+        if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) {
+            cachedPlayerRootDiv = document.querySelector('.video-player');
+        }
+        installSmartStripNoticeStyle();
         if (data.hasAds) { hideTwitchAdOverlays(); }
     }
     // Traverse React's fiber tree to find Twitch's player and player state instances
