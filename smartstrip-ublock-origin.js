@@ -1,5 +1,5 @@
 smartstrip.js text/javascript
-// SmartStrip 0.1.4 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
+// SmartStrip 0.2.0 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
 // Upstream blob SHA: 4d1cd129a4d9efbcf4b395cc5d16a0e4c022a13d
 // https://github.com/ryanbr/TwitchAdSolutions/blob/master/vaft/vaft-ublock-origin.js
 // MIT License
@@ -62,7 +62,7 @@ smartstrip.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 227;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[SmartStrip] 0.1.4 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
+    console.log('[SmartStrip] 0.2.0 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -499,6 +499,7 @@ smartstrip.js text/javascript
                     ${notifyAdComplete.toString()}
                     ${smartstripAllLive.toString()}
                     ${smartstripWithin.toString()}
+                    ${smartstripWindow.toString()}
                     ${smartstripExpired.toString()}
                     ${smartstripProbe.toString()}
                     ${stripAdSegments.toString()}
@@ -659,6 +660,9 @@ smartstrip.js text/javascript
                 this.addEventListener('message', (e) => {
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
+                        if (e.data.hasAds && !playerBufferState.inAdBreak) {
+                            playerBufferState.ssResume = {at:Date.now(), path:location.pathname};
+                        }
                         updateAdblockBanner(e.data);
                         // Every backup type had ads this break, so the worker holds one (AllBackupsAdLadenAt). The stall reloads below read this: a reload opens a fresh session with its own ad.
                         playerBufferState.allBackupsAdLaden = !!(e.data.hasAds && e.data.allBackupsAdLaden);
@@ -1559,6 +1563,48 @@ smartstrip.js text/javascript
     // still owns its network request; a late reply cannot commit a backup.
     // AVC: one shared probe round per stream. No synthetic media and no replay.
     // Limit cleanup to fully expired Twitch ad metadata on an all-live window.
+    // For backups without a Twitch live-resume marker, require dated evidence.
+    // Never splice across holes, encryption state, partial playlists or open cues.
+    function smartstripWindow(raw) {
+        const lines = raw.split(/\r?\n/);
+        const segments = [];
+        let unsafe = false, pdt = NaN, previous = -Infinity, adEnd = 0;
+        for (let i=0; i<lines.length; i++) {
+            const l = lines[i];
+            if (/^#EXT-X-(?:KEY|MAP|BYTERANGE|GAP|SKIP|CUE|PART|PRELOAD|DISCONTINUITY|ENDLIST|I-FRAMES|STREAM-INF|TWITCH-PREFETCH)/.test(l)) unsafe=true;
+            if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) pdt=Date.parse(l.slice(25));
+            if (hasAdTags(l)) {
+                const w=getDeclaredAdWindow(l);
+                if (!l.startsWith('#EXT-X-DATERANGE:') || w.starts.length!==1 || !w.endMs ||
+                    (l.includes('POD-LENGTH=') && !l.includes('POD-LENGTH="1"') && !w.podEndMs)) unsafe=true;
+                adEnd=Math.max(adEnd,w.endMs,w.podEndMs);
+            }
+            if (!l.startsWith('#EXTINF:')) continue;
+            const uri=(lines[i+1]||'').trim();
+            const duration=parseFloat(l.slice(8));
+            if (!uri || uri.startsWith('#') || !Number.isFinite(duration) || duration<=0) unsafe=true;
+            const live=/^#EXTINF:[0-9]+(?:\.[0-9]+)?,live$/.test(l.trim()) &&
+                !AdSegmentCache.has(uri) && !AdSegmentURLPatterns.some(x=>uri.includes(x));
+            if (Number.isFinite(pdt) && pdt<=previous) unsafe=true;
+            if (Number.isFinite(pdt)) previous=pdt;
+            segments.push({live,pdt,duration});
+            pdt=NaN;
+        }
+        let n=segments.length;
+        while (n && segments[n-1].live) n--;
+        const count=segments.filter(x=>x.live).length;
+        const stats='live'+count+'-total'+segments.length+'-tail'+(segments.length-n);
+        const reject={stats,text:null};
+        if (unsafe || !n || !adEnd || segments.length-n<2 || !/^#EXT-X-MEDIA-SEQUENCE:\d+\r?$/m.test(raw)) return reject;
+        for (let i=n;i<segments.length;i++) {
+            const seg=segments[i];
+            if (!Number.isFinite(seg.pdt) || seg.pdt<adEnd) return reject;
+            if (i>n && Math.abs(seg.pdt-segments[i-1].pdt-segments[i-1].duration*1000)>250) return reject;
+        }
+        const out=earlyReleasePlaylist(raw,2);
+        if (!out || out.dropped!==n || hasAdTags(out.text) || !smartstripAllLive(out.text)) return reject;
+        return {stats,text:out.text};
+    }
     function smartstripExpired(text) {
         if (!hasAdTags(text) || !smartstripAllLive(text) || text.includes('#EXT-X-CUE-')) return text;
         const lines = text.split(/\r?\n/);
@@ -1607,7 +1653,7 @@ smartstrip.js text/javascript
             clearTimeout(timer);
             controller.abort();
             if (si.ssRound === round) si.ssRound = null;
-            console.log('[AD DEBUG] SmartStrip 0.1.4 probes=' + queue.length + ' elapsedMs=' + (Date.now()-start) + ' selected=' + (result?.type || 'none') + ' tokens=' + si.BreakTokenFetches + ' results=' + [...reasons].map(([t,r])=>t+'='+ (r==='pending' ? (result?'cancelled':'timeout') : r)).join(','));
+            console.log('[AD DEBUG] SmartStrip 0.2.0 probes=' + queue.length + ' elapsedMs=' + (Date.now()-start) + ' selected=' + (result?.type || 'none') + ' tokens=' + si.BreakTokenFetches + ' results=' + [...reasons].map(([t,r])=>t+'='+ (r==='pending' ? (result?'cancelled':'timeout') : r)).join(','));
             done(result);
         };
         const timer = setTimeout(()=>finish(alternate), 2000);
@@ -1654,10 +1700,11 @@ smartstrip.js text/javascript
                 stage='playlist'; const raw = absolutizePlaylistUris(await read(variant),variant);
                 if (signal.aborted) return;
                 const tail = EarlyAdRelease && getLiveMarkerAdOver(raw,2).over && earlyReleasePlaylist(raw,2);
-                const media = tail ? tail.text : smartstripExpired(raw);
+                const windowInfo = smartstripWindow(raw);
+                const media = tail ? tail.text : (EarlyAdRelease && windowInfo.text) || smartstripExpired(raw);
                 stage='validation';
                 if (hasAdTags(media) || !smartstripAllLive(media)) {
-                    reasons.set(type,smartstripAllLive(media)?'markers':(getHeldAdSegmentUrls(media).length?'nonlive':'unsafe'));
+                    reasons.set(type,(smartstripAllLive(media)?'markers':(getHeldAdSegmentUrls(media).length?'nonlive':'unsafe'))+'-'+windowInfo.stats);
                     (si.LoggedBackupAdsByType ||= new Set()).add(type);
                     if (type===si.ActiveBackupPlayerType) si.ActiveBackupPlayerType=null;
                     return;
@@ -1668,7 +1715,7 @@ smartstrip.js text/javascript
                 const end = x => seq(x)+(x.match(/^#EXTINF:/gm)||[]).length;
                 if (seq(media)<seq(main)-10 || end(media)>end(main)+10) { reasons.set(type,'sequence-gap'); return; }
                 const desc = describeVariant(master,variant);
-                reasons.set(type,tail?'released':media!==raw?'expired':'clean');
+                reasons.set(type,tail?'released':windowInfo.text && media!==raw?'dated-tail':media!==raw?'expired':'clean');
                 const match = {type,raw:tail?raw:media,desc,fresh};
                 if (desc.split(' ')[0]===resolution.Resolution) finish(match);
                 else alternate ||= match;
@@ -4153,6 +4200,9 @@ smartstrip.js text/javascript
                         playerBufferState.loggedPauseIntent = false;
                     });
                 }
+                try {
+                    smartstripResume(playerBufferState,playerAndState,video,Date.now());
+                } catch {}
                 noteFrozenPicture(video);
             }
         }
@@ -4871,6 +4921,31 @@ smartstrip.js text/javascript
     // loading-circle reload and the auto-resume for as long as it lasted. The player still reporting
     // isPaused() === false is what tells it apart from a user pausing during a stall. Main scope;
     // reads the player found by the last monitor tick; never throws.
+    // A single retry only when Twitch still requests playback. A genuinely
+    // paused player, including ambiguous Idle, keeps its original pause.
+    function smartstripResume(state,pm,v,now) {
+        const r=state.ssResume;
+        if (!r || r.done) return;
+        if (r.path!==location.pathname || now-r.at>120000 || state.userPauseIntent ||
+            (!state.inAdBreak && (!state.adBreakEndedAt || now-state.adBreakEndedAt>6000))) {
+            r.done=true; return;
+        }
+        if (!v || !v.isConnected || !v.paused || v.ended || v.seeking || v.error ||
+            pm.state?.props?.content?.type!=='live' || isDocumentHidden() || isOfflineNow() ||
+            state.allBackupsAdLaden || state.lastWorkerPollAt<now-5000 ||
+            v.readyState<3 || !v.buffered?.length || pm.player.isPaused()!==false ||
+            !['Idle','Buffering'].includes(pm.player.getState())) { r.since=0; return; }
+        let ready=false;
+        for(let i=0;i<v.buffered.length;i++) {
+            if(v.buffered.start(i)<=v.currentTime && v.buffered.end(i)>=v.currentTime+0.5) ready=true;
+        }
+        if (!ready) { r.since=0; return; }
+        if (!r.since || r.video!==v) {r.video=v; r.since=now; return;}
+        if(now-r.since<1800) return;
+        r.done=true; r.video=null;
+        console.log('[AD DEBUG] SmartStrip buffered resume, one attempt');
+        playPlayer(pm.player,'SmartStrip buffered resume');
+    }
     function isPlayerBufferingPause() {
         try {
             const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
