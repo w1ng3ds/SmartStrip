@@ -1,5 +1,5 @@
 smartstrip.js text/javascript
-// SmartStrip 0.1.1 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
+// SmartStrip 0.1.2 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
 // Upstream blob SHA: 4d1cd129a4d9efbcf4b395cc5d16a0e4c022a13d
 // https://github.com/ryanbr/TwitchAdSolutions/blob/master/vaft/vaft-ublock-origin.js
 // MIT License
@@ -62,7 +62,7 @@ smartstrip.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 227;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[SmartStrip] 0.1.1 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
+    console.log('[SmartStrip] 0.1.2 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -239,6 +239,8 @@ smartstrip.js text/javascript
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
             EarlyReleaseCarryOver: false,// EarlyAdRelease: the main playlist was released this break, so keep releasing it after the break until Twitch drops the held block itself
             FailedBackupPlayerTypes: new Map(),
+            SmartStripTokenAttempts: new Map(),
+            SmartStripAllKnownAdLaden: false,
             BreakTokenFetches: 0,// fresh backup access tokens fetched this break, each a new viewer session (the end-of-break summary)
             BreakCommitNotes: new Set(),// commit-reason and clean-again lines already logged this break (noteBackupCommit)
             LastServedBackupM3u8: null,// the backup playlist last served this break, for the release-switch line
@@ -2371,6 +2373,8 @@ smartstrip.js text/javascript
                 streamInfo.CycleRescuedThisBreak = false;
                 streamInfo.LastCommittedBackupPlayerType = null;
                 streamInfo.BreakTokenFetches = 0;
+                streamInfo.SmartStripTokenAttempts.clear();
+                streamInfo.SmartStripAllKnownAdLaden = false;
                 streamInfo.BreakCommitNotes.clear();
                 streamInfo.LoggedEarlyReloadAfterReload = false;
                 streamInfo.EarlyReloadSentAt = 0;
@@ -2556,6 +2560,7 @@ smartstrip.js text/javascript
             streamInfo.CsaiOnlyThisBreak = false;
             const backupSearchStart = Date.now();
             const smartstripDeadline = backupSearchStart + 3500;
+            const smartstripFreshDeadline = smartstripDeadline - (streamInfo.HeldSessionRecheck?.sessions.size ? 1200 : 0);
             const backupVariantByType = {};// diag: the variant each backup type offered this search, for the commit log
             let backupColdTokenFetches = 0;// diag: cold-cache token round-trips this backup search (0 = warm — encodings cache hit)
             let backupPlayerType = null;
@@ -2730,7 +2735,7 @@ smartstrip.js text/javascript
             const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (Date.now() - streamInfo.MainHeldForAdsAt) < 20000;
             if (holdingMain) { playerTypesToTry.length = 0; }
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
-            for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length && Date.now() < smartstripDeadline; playerTypeIndex++) {
+            for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length && Date.now() < smartstripFreshDeadline; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -2741,20 +2746,28 @@ smartstrip.js text/javascript
                 if (failedAt && (Date.now() - failedAt) < 5000) {
                     continue;
                 }
+                // A known ad-laden session has its own running ad clock. Recheck that
+                // session below instead of resetting it with another access token.
+                const smartstripHeld = streamInfo.HeldSessionRecheck?.sessions.get(playerType);
+                if (!isEnhanced && smartstripHeld && playerType !== streamInfo.ActiveBackupPlayerType &&
+                    getStreamUrlForResolution(smartstripHeld.encodingsM3u8, currentResolution, streamInfo, false) === smartstripHeld.url) { continue; }
                 const isFullyCachedPlayerType = playerType != realPlayerType;
-                for (let i = 0; i < 2 && Date.now() < smartstripDeadline; i++) {
+                for (let i = 0; i < 2 && Date.now() < smartstripFreshDeadline; i++) {
                     // This caches the m3u8 if it doesn't have ads. If the already existing cache has ads it fetches a new version (second loop)
                     let isFreshM3u8 = false;
                     let encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType];
                     if (!encodingsM3u8) {
+                        const tries = streamInfo.SmartStripTokenAttempts.get(realPlayerType) || 0;
+                        if (tries >= 2) { break; }
+                        streamInfo.SmartStripTokenAttempts.set(realPlayerType, tries + 1);
                         isFreshM3u8 = true;
                         backupColdTokenFetches++;
                         streamInfo.BreakTokenFetches++;
                         try {
                             const backupSignedOut = BackupTokensSignedOut === true && !streamInfo.SignedInBackupFallback;
-                            const accessTokenResponse = await smartstripWithin(smartstripDeadline, () => getAccessToken(streamInfo.ChannelName, realPlayerType, backupSignedOut));
+                            const accessTokenResponse = await smartstripWithin(smartstripFreshDeadline, () => getAccessToken(streamInfo.ChannelName, realPlayerType, backupSignedOut));
                             if (accessTokenResponse.status === 200) {
-                                const accessToken = await smartstripWithin(smartstripDeadline, () => accessTokenResponse.json());
+                                const accessToken = await smartstripWithin(smartstripFreshDeadline, () => accessTokenResponse.json());
                                 // Twitch returns streamPlaybackAccessToken in two observed shapes:
                                 //   { data: { streamPlaybackAccessToken: {...} } } (most player types)
                                 //   { streamPlaybackAccessToken: {...} } (flatter, observed for 'embed')
@@ -2792,9 +2805,9 @@ smartstrip.js text/javascript
                                 if (usherCandidate.hasPlatformSuffix) {
                                     urlInfo.searchParams.set('player_type', usherCandidate.playerType);
                                 }
-                                const encodingsM3u8Response = await smartstripWithin(smartstripDeadline, () => fetchWithTimeout(realFetch, urlInfo.href, Math.max(1, smartstripDeadline - Date.now()), 'Usher backup fetch (' + realPlayerType + ')'));
+                                const encodingsM3u8Response = await smartstripWithin(smartstripFreshDeadline, () => fetchWithTimeout(realFetch, urlInfo.href, Math.max(1, smartstripFreshDeadline - Date.now()), 'Usher backup fetch (' + realPlayerType + ')'));
                                 if (encodingsM3u8Response.status === 200) {
-                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await smartstripWithin(smartstripDeadline, () => encodingsM3u8Response.text());
+                                    encodingsM3u8 = streamInfo.BackupEncodingsM3U8Cache[playerType] = await smartstripWithin(smartstripFreshDeadline, () => encodingsM3u8Response.text());
                                     // Reset detection diagnostic counter on success — token fetched, m3u8 fetched.
                                     streamInfo.ConsecutiveTokenFetchFailures = 0;
                                     streamInfo.LoggedTokenFailureStreak = false;
@@ -2807,7 +2820,7 @@ smartstrip.js text/javascript
                                 }
                             } else {
                                 let errorBody = '';
-                                try { errorBody = ' — ' + (await smartstripWithin(smartstripDeadline, () => accessTokenResponse.text())).substring(0, 200); } catch {}
+                                try { errorBody = ' — ' + (await smartstripWithin(smartstripFreshDeadline, () => accessTokenResponse.text())).substring(0, 200); } catch {}
                                 console.log('[AD DEBUG] Access token HTTP ' + accessTokenResponse.status + ' for ' + realPlayerType + (accessTokenResponse.status === 403 ? ' (integrity: ' + (ClientIntegrityHeader ? 'present' : 'missing') + ')' : '') + errorBody);
                                 streamInfo.FailedBackupPlayerTypes.set(realPlayerType, Date.now());
                                 streamInfo.ConsecutiveTokenFetchFailures = (streamInfo.ConsecutiveTokenFetchFailures || 0) + 1;
@@ -2830,9 +2843,9 @@ smartstrip.js text/javascript
                         try {
                             const streamM3u8Url = getStreamUrlForResolution(encodingsM3u8, currentResolution, streamInfo, isEnhanced && !!streamInfo.ModifiedM3U8 && streamInfo.IsUsingModifiedM3U8);
                             backupVariantByType[playerType] = describeVariant(encodingsM3u8, streamM3u8Url);
-                            const streamM3u8Response = await smartstripWithin(smartstripDeadline, () => fetchWithTimeout(realFetch, streamM3u8Url, Math.max(1, smartstripDeadline - Date.now()), 'Backup variant fetch (' + playerType + ')'));
+                            const streamM3u8Response = await smartstripWithin(smartstripFreshDeadline, () => fetchWithTimeout(realFetch, streamM3u8Url, Math.max(1, smartstripFreshDeadline - Date.now()), 'Backup variant fetch (' + playerType + ')'));
                             if (streamM3u8Response.status == 200) {
-                                const m3u8Text = absolutizePlaylistUris(await smartstripWithin(smartstripDeadline, () => streamM3u8Response.text()), streamM3u8Url);
+                                const m3u8Text = absolutizePlaylistUris(await smartstripWithin(smartstripFreshDeadline, () => streamM3u8Response.text()), streamM3u8Url);
                                 if (m3u8Text && m3u8Text.startsWith('#EXTM3U') && m3u8Text.includes('#EXTINF:')) {
                                     // Once per fetch; read below. An ad that is over counts as clean: Twitch keeps the ad block and its
                                     // markers ~30s after the ad, and once its live marker has 2 live segments behind the block, the early
@@ -2859,28 +2872,16 @@ smartstrip.js text/javascript
                                         fallbackM3u8 = m3u8Text;
                                         fallbackHasAds = backupHasAds;
                                     }
-                                    if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
-                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && backupUsable) {
-                                            // Logged (and the rescue flag set) after the numbering check below, only if this backup is still served then.
-                                            freezeSwitch = { type: playerType, from: streamInfo.LastCommittedBackupPlayerType };
-                                        }
-                                        backupPlayerType = playerType;
-                                        backupM3u8 = m3u8Text;
-                                        backupCommitReason = backupHasAds ? (holdingLastResort ? 'last resort' : 'last type tried, no fallback fetched') : 'clean';// a held poll tries only the held type, so it lands here unless that is the fallback type
-                                        backupCommitHasAds = backupHasAds;
-                                        backupCommitFresh = isFreshM3u8;
-                                        break;
-                                    }
                                     // Keep this ad-laden session for the hold's recheck below (TTV-AB 32.0.0): its ad ends
                                     // within the break, and rechecking it costs a playlist fetch, not a new token. The
-                                    // newest per type, full quality only (autoplay is the 360p last resort) and AVC only.
-                                    if (backupHasAds && !isEnhanced && realPlayerType !== 'autoplay') {
+                                    // one per type, AVC only; autoplay remains lowest priority.
+                                    if (backupHasAds && !isEnhanced) {
                                         if (!streamInfo.HeldSessionRecheck) { streamInfo.HeldSessionRecheck = { sessions: new Map(), checks: 0, adFree: 0, firstAdFreeAt: 0, selectedType: '', selectedAt: 0, skipLogged: false }; }
                                         // A fresh session for a type already watched has its own new ad, which ends later: keep whichever ends first.
                                         const heldAdWindow = getDeclaredAdWindow(m3u8Text);
                                         const heldAdEnd = Math.max(heldAdWindow.podEndMs, heldAdWindow.endMs);
                                         const heldKnown = streamInfo.HeldSessionRecheck.sessions.get(playerType);
-                                        if (!heldKnown || !(heldKnown.adEnd > 0) || (heldAdEnd > 0 && heldAdEnd < heldKnown.adEnd)) {
+                                        if (!heldKnown || heldKnown.url !== streamM3u8Url || !(heldKnown.adEnd > 0) || (heldAdEnd > 0 && heldAdEnd < heldKnown.adEnd)) {
                                             streamInfo.HeldSessionRecheck.sessions.set(playerType, { encodingsM3u8: encodingsM3u8, url: streamM3u8Url, adEnd: heldAdEnd, cleanEdge: 0, lookedAt: 0 });
                                         }
                                     }
@@ -2902,6 +2903,24 @@ smartstrip.js text/javascript
                                             }
                                             console.log('[AD DEBUG] Backup stream (' + playerType + ') also has ads' + (streamInfo.AdBreakStartedAt ? ' ' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break' : '') + backupAdNote);
                                         }
+                                    }
+                                    // On AVC, an ad-laden alternative is not a recovery.
+                                    // Preserve main numbering unless an already-active backup
+                                    // must remain in use. Its session is still rechecked below.
+                                    if (backupHasAds && !isEnhanced && playerType !== streamInfo.ActiveBackupPlayerType) {
+                                        break;
+                                    }
+                                    if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {
+                                        if ((streamInfo.ConsecutiveAllStrippedPolls || 0) >= 1 && backupUsable) {
+                                            // Logged (and the rescue flag set) after the numbering check below, only if this backup is still served then.
+                                            freezeSwitch = { type: playerType, from: streamInfo.LastCommittedBackupPlayerType };
+                                        }
+                                        backupPlayerType = playerType;
+                                        backupM3u8 = m3u8Text;
+                                        backupCommitReason = backupHasAds ? (holdingLastResort ? 'last resort' : 'last type tried, no fallback fetched') : 'clean';// a held poll tries only the held type, so it lands here unless that is the fallback type
+                                        backupCommitHasAds = backupHasAds;
+                                        backupCommitFresh = isFreshM3u8;
+                                        break;
                                     }
                                     if (isFullyCachedPlayerType || isDoingMinimalRequests) {
                                         backupPlayerType = playerType;
@@ -2959,11 +2978,13 @@ smartstrip.js text/javascript
             // sessions found ad-laden may share main's numbering and end their ad sooner (2026-12-09, aspen: autoplay
             // numbered from 183 held main, while full-quality sessions numbered in line with it ended 8.5-14.5s first).
             // A rechecked session still faces the numbering check below.
-            if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced && smartstripDeadline - Date.now() > 300) {
+            if (heldRecheck && heldRecheck.sessions.size && (!backupM3u8 || backupCommitHasAds) && !isEnhanced && smartstripDeadline - Date.now() > 300) {
                 // A session one look into confirming goes first, then the one looked at longest ago, so every session
                 // is seen within a couple of polls rather than the same 4 every time (upstream orders them so too).
-                const heldCandidates = [...heldRecheck.sessions].filter((entry) => !holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType)
-                    .sort((a, b) => ((b[1].cleanEdge > 0) - (a[1].cleanEdge > 0)) || (a[1].lookedAt - b[1].lookedAt)).slice(0, 4);
+                const heldCandidates = [...heldRecheck.sessions].filter((entry) =>
+                    (!holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType) &&
+                    getStreamUrlForResolution(entry[1].encodingsM3u8, currentResolution, streamInfo, false) === entry[1].url)
+                    .sort((a, b) => ((b[1].cleanEdge > 0) - (a[1].cleanEdge > 0)) || (a[1].lookedAt - b[1].lookedAt) || ((a[0] === 'autoplay') - (b[0] === 'autoplay'))).slice(0, 4);
                 const heldLooks = await Promise.all(heldCandidates.map(async (entry) => {
                     try {
                         const heldResponse = await smartstripWithin(smartstripDeadline, () => fetchWithTimeout(realFetch, entry[1].url, Math.max(1, smartstripDeadline - Date.now()), 'Held session recheck (' + entry[0] + ')'));
@@ -2988,7 +3009,7 @@ smartstrip.js text/javascript
                     if (!heldRecheck.firstAdFreeAt) { heldRecheck.firstAdFreeAt = Date.now(); }
                     // Fresh by the playlist's leading edge: MEDIA-SEQUENCE stays frozen while the held block remains.
                     const heldEdge = getPlaylistEdgeMs(look.text);
-                    if (heldSelected || !(heldEdge > 0)) { continue; }
+                    if ((heldSelected && (heldSelected.type !== 'autoplay' || look.type === 'autoplay')) || !(heldEdge > 0)) { continue; }
                     if (!(look.session.cleanEdge > 0 && heldEdge > look.session.cleanEdge)) { look.session.cleanEdge = heldEdge; continue; }
                     // Worth a switch only if main's own ad ends well after this one: main is released the same way
                     // once its ad is over, so the gain is the gap between the two ends, and each switch is a splice.
@@ -3232,7 +3253,10 @@ smartstrip.js text/javascript
             // asks Twitch for a new session for the main stream: one more fresh token like the
             // ones that all just came back with ads. In the field log above both reloads came
             // back "still ads" within seconds; holding the backup is what lets that recover.
-            const allBackupsAdLaden = streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;// a reload is a fresh session with its own ad either way
+            const smartstripAllKnownAdLaden = !backupM3u8 && !isEnhanced &&
+                (streamInfo.LoggedBackupAdsByType?.size || 0) >= (BackupPlayerTypes.length + (PreferLowQualityBackup ? 1 : 0));
+            streamInfo.SmartStripAllKnownAdLaden = smartstripAllKnownAdLaden;
+            const allBackupsAdLaden = smartstripAllKnownAdLaden || streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;// a reload is a fresh session with its own ad either way
             if (allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.LoggedEarlyReloadSkipThisBreak) {
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
                 console.log('[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding the backup instead');
@@ -3567,7 +3591,7 @@ smartstrip.js text/javascript
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
             activeBackupPlayerType: streamInfo.ActiveBackupPlayerType,
-            allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0
+            allBackupsAdLaden: (streamInfo.IsShowingAd && streamInfo.SmartStripAllKnownAdLaden) || streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0
         });
         return textStr;
     }
@@ -6208,4 +6232,3 @@ smartstrip.js text/javascript
         postTwitchWorkerMessage('AllSegmentsAreAdSegments');
     };
 })();
-
