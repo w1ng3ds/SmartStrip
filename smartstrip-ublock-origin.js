@@ -1,5 +1,5 @@
 smartstrip.js text/javascript
-// SmartStrip 0.1.2 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
+// SmartStrip 0.1.3 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
 // Upstream blob SHA: 4d1cd129a4d9efbcf4b395cc5d16a0e4c022a13d
 // https://github.com/ryanbr/TwitchAdSolutions/blob/master/vaft/vaft-ublock-origin.js
 // MIT License
@@ -62,7 +62,7 @@ smartstrip.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 227;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[SmartStrip] 0.1.2 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
+    console.log('[SmartStrip] 0.1.3 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -499,6 +499,7 @@ smartstrip.js text/javascript
                     ${notifyAdComplete.toString()}
                     ${smartstripAllLive.toString()}
                     ${smartstripWithin.toString()}
+                    ${smartstripProbe.toString()}
                     ${stripAdSegments.toString()}
                     ${videoCodecFamily.toString()}
                     ${absolutizePlaylistUris.toString()}
@@ -820,10 +821,15 @@ smartstrip.js text/javascript
                         }
                     }
                 });
+                const requests = new Map();
                 this.addEventListener('message', async event => {
+                    if (event.data.key === 'SmartStripCancel') requests.get(event.data.value)?.abort();
                     if (event.data.key == 'FetchRequest') {
                         const fetchRequest = event.data.value;
-                        const responseData = await handleWorkerFetchRequest(fetchRequest);
+                        const controller = new AbortController();
+                        requests.set(fetchRequest.id,controller);
+                        const responseData = await handleWorkerFetchRequest(fetchRequest,controller);
+                        requests.delete(fetchRequest.id);
                         this.postMessage({
                             key: 'FetchResponse',
                             value: responseData
@@ -1550,6 +1556,110 @@ smartstrip.js text/javascript
     }
     // Deadline covers both fetch and response-body promises. The original GQL bridge
     // still owns its network request; a late reply cannot commit a backup.
+    // AVC: one shared probe round per stream. No synthetic media and no replay.
+    async function smartstripProbe(si, resolution, main, types, fetcher) {
+        if (si.ssRound) {
+            const prev = si.ssRound;
+            const answer = await prev.promise;
+            return prev.resolution === resolution ? answer : null;
+        }
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const start = Date.now();
+        const round = si.ssRound = { controller, resolution };
+        const cache = si.BackupEncodingsM3U8Cache;
+        const seen = si.ssSeen || (si.ssSeen = new Map());
+        const active = si.ActiveBackupPlayerType;
+        const candidates = [...new Set(types)].filter(t =>
+            (cache[t] || (si.SmartStripTokenAttempts.get(t)||0)<2) &&
+            (!si.FailedBackupPlayerTypes.has(t) || start-si.FailedBackupPlayerTypes.get(t)>=5000));
+        candidates.sort((a,b)=>Number(b===active)-Number(a===active) ||
+            (seen.get(a)||0)-(seen.get(b)||0));
+        const queue = candidates.slice(0, active && cache[active] ? 1 : 3);
+        let done;
+        round.promise = new Promise(resolve => { done = resolve; });
+        let remaining = queue.length, finished = false, alternate = null;
+        const finish = result => {
+            if (finished) return;
+            finished = true;
+            if (!result && active === si.ActiveBackupPlayerType) si.ActiveBackupPlayerType = null;
+            clearTimeout(timer);
+            controller.abort();
+            if (si.ssRound === round) si.ssRound = null;
+            console.log('[AD DEBUG] SmartStrip 0.1.3 probes=' + queue.length + ' elapsedMs=' + (Date.now()-start) + ' selected=' + (result?.type || 'none') + ' tokens=' + si.BreakTokenFetches);
+            done(result);
+        };
+        const timer = setTimeout(()=>finish(alternate), 2000);
+        round.stop = () => finish(null);
+        if (!remaining) finish(null);
+        async function read(url) {
+            const response = await fetcher(url, {signal});
+            if (signal.aborted || response.status !== 200) throw Error('playlist unavailable');
+            const text = await response.text();
+            if (signal.aborted || !text.startsWith('#EXTM3U')) throw Error('invalid playlist');
+            return text;
+        }
+        async function probe(type) {
+            seen.set(type, (si.ssOrder = (si.ssOrder || 0)+1));
+            let master = cache[type];
+            const fresh = !master;
+            try {
+                if (!master) {
+                    si.SmartStripTokenAttempts.set(type,(si.SmartStripTokenAttempts.get(type)||0)+1);
+                    si.BreakTokenFetches++;
+                    const anon = BackupTokensSignedOut && !si.SignedInBackupFallback;
+                    const response = await getAccessToken(si.ChannelName,type,anon,signal);
+                    if (signal.aborted) return;
+                    const json = response.status===200 ? await response.json() : null;
+                    if (signal.aborted) return;
+                    const token = json?.data?.streamPlaybackAccessToken || json?.streamPlaybackAccessToken;
+                    if (!token?.signature || !token?.value) {
+                        if (anon) noteSignedOutBackupFailure(si,type,'no token');
+                        throw Error('no token');
+                    }
+                    const target = new URL('https://usher.ttvnw.net/api/'+(V2API?'v2/':'')+'channel/hls/'+si.ChannelName+'.m3u8'+si.UsherParams);
+                    target.searchParams.set('sig',token.signature);
+                    target.searchParams.set('token',token.value);
+                    if (target.searchParams.has('play_session_id')) target.searchParams.set('play_session_id',crypto.randomUUID().replaceAll('-',''));
+                    const parsed = parseBackupCandidate(type);
+                    if (parsed.hasPlatformSuffix) target.searchParams.set('player_type',parsed.playerType);
+                    master = await read(target.href);
+                    if (signal.aborted) return;
+                    cache[type] = master;
+                }
+                const variant = getStreamUrlForResolution(master,resolution,si,false);
+                if (!variant) throw Error('no compatible rendition');
+                const raw = absolutizePlaylistUris(await read(variant),variant);
+                if (signal.aborted) return;
+                const tail = EarlyAdRelease && getLiveMarkerAdOver(raw,2).over && earlyReleasePlaylist(raw,2);
+                const media = tail ? tail.text : raw;
+                if (hasAdTags(media) || !smartstripAllLive(media)) {
+                    (si.LoggedBackupAdsByType ||= new Set()).add(type);
+                    if (type===si.ActiveBackupPlayerType) si.ActiveBackupPlayerType=null;
+                    return;
+                }
+                const edge = getPlaylistEdgeMs(main), other = getPlaylistEdgeMs(media);
+                if (edge && other && Math.abs(edge-other)>20000) return;
+                const seq = x => Number(x.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1]);
+                const end = x => seq(x)+(x.match(/^#EXTINF:/gm)||[]).length;
+                if (seq(media)<seq(main)-10 || end(media)>end(main)+10) return;
+                const desc = describeVariant(master,variant);
+                const match = {type,raw,desc,fresh};
+                if (desc.split(' ')[0]===resolution.Resolution) finish(match);
+                else alternate ||= match;
+            } catch {
+                if (!signal.aborted) {
+                    cache[type]=null;
+                    si.FailedBackupPlayerTypes.set(type,Date.now());
+                    if (type===si.ActiveBackupPlayerType) si.ActiveBackupPlayerType=null;
+                }
+            } finally {
+                if (--remaining===0) finish(alternate);
+            }
+        }
+        for (const type of queue) probe(type);
+        return round.promise;
+    }
     async function smartstripWithin(deadline, task) {
         const ms = deadline - Date.now();
         if (ms <= 0) { throw new Error('SmartStrip search deadline'); }
@@ -2331,6 +2441,7 @@ smartstrip.js text/javascript
                 }
             }
         }
+        if (!haveAdTags) streamInfo.ssRound?.stop();
         if (!haveAdTags && streamInfo.LiveMarkerCleanPolls > 0 && haveAdTags === rawAdTags) {
             console.log('[AD DEBUG] Leftover ad markers gone after ' + streamInfo.LiveMarkerCleanPolls + ' poll(s) counted as clean by LiveMarkerBreakEnd');
             streamInfo.LiveMarkerCleanPolls = 0;
@@ -2373,6 +2484,7 @@ smartstrip.js text/javascript
                 streamInfo.CycleRescuedThisBreak = false;
                 streamInfo.LastCommittedBackupPlayerType = null;
                 streamInfo.BreakTokenFetches = 0;
+                streamInfo.ssRound?.stop(); streamInfo.ssSeen = new Map();
                 streamInfo.SmartStripTokenAttempts.clear();
                 streamInfo.SmartStripAllKnownAdLaden = false;
                 streamInfo.BreakCommitNotes.clear();
@@ -2735,7 +2847,16 @@ smartstrip.js text/javascript
             const holdingMain = streamInfo.MainHeldForAdsAt > 0 && (Date.now() - streamInfo.MainHeldForAdsAt) < 20000;
             if (holdingMain) { playerTypesToTry.length = 0; }
             let freezeSwitch = null;// a clean type found during a freeze, reported once the commit is final
-            for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length && Date.now() < smartstripFreshDeadline; playerTypeIndex++) {
+            if (!isEnhanced && SimulatedAdsDepth === 0 && IsAdStrippingEnabled) {
+                const hit = await smartstripProbe(streamInfo,currentResolution,textStr,playerTypesToTry,realFetch);
+                if (hit && streamInfo.IsShowingAd) {
+                    backupPlayerType = hit.type;
+                    backupM3u8 = hit.raw;
+                    backupVariantByType[hit.type] = hit.desc;
+                    backupCommitFresh = hit.fresh;
+                    backupCommitReason = 'clean';
+                }
+            } else for (let playerTypeIndex = 0; !backupM3u8 && playerTypeIndex < playerTypesToTry.length && Date.now() < smartstripFreshDeadline; playerTypeIndex++) {
                 const playerType = playerTypesToTry[playerTypeIndex];
                 const realPlayerType = playerType.replace('-CACHED', '');
                 const failedAt = streamInfo.FailedBackupPlayerTypes.get(realPlayerType);
@@ -3635,7 +3756,7 @@ smartstrip.js text/javascript
         }
         return { playerType: playerType, platform: platform, hasPlatformSuffix: playerType !== raw };
     }
-    function getAccessToken(channelName, candidate, signedOut) {
+    function getAccessToken(channelName, candidate, signedOut, signal) {
         // The caller passes the full candidate (which keeps its own lockout key and log
         // identity); GQL needs the real pair.
         const parsed = parseBackupCandidate(candidate);
@@ -3658,10 +3779,10 @@ smartstrip.js text/javascript
                 }
             }
         };
-        return gqlRequest(body, signedOut === true);// the caller decides: BackupTokensSignedOut, unless refused on this stream
+        return gqlRequest(body, signedOut === true, signal);// the caller decides: BackupTokensSignedOut, unless refused on this stream
     }
     // Send a GQL request to Twitch via the main thread (workers can't make credentialed requests)
-    function gqlRequest(body, signedOut) {
+    function gqlRequest(body, signedOut, signal) {
         if (!GQLDeviceID) {
             GQLDeviceID = '';
             const dcharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -3713,6 +3834,12 @@ smartstrip.js text/javascript
                 reject(new Error('SmartStrip GQL bridge timeout'));
             }, 6000);
             pendingFetchRequests.set(requestId, { resolve, reject, timeoutId });
+            signal?.addEventListener('abort', () => {
+                if (!pendingFetchRequests.delete(requestId)) return;
+                clearTimeout(timeoutId);
+                postMessage({key:'SmartStripCancel',value:requestId});
+                reject(Error('cancelled'));
+            }, {once:true});
             postMessage({
                 key: 'FetchRequest',
                 value: fetchRequest
@@ -5592,10 +5719,9 @@ smartstrip.js text/javascript
             worker.postMessage({key: key, value: value});
         });
     }
-    async function handleWorkerFetchRequest(fetchRequest) {
+    async function handleWorkerFetchRequest(fetchRequest, controller) {
         // 5s AbortController timeout — bounds worst-case wait when Twitch GQL hangs.
         // AbortError flows through the existing catch + FailedBackupPlayerTypes lockout.
-        const controller = new AbortController();
         const timeoutMs = 5000;
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
         try {
@@ -6232,3 +6358,4 @@ smartstrip.js text/javascript
         postTwitchWorkerMessage('AllSegmentsAreAdSegments');
     };
 })();
+
