@@ -1,5 +1,5 @@
 smartstrip.js text/javascript
-// SmartStrip 0.1.3 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
+// SmartStrip 0.1.4 experimental; based on TwitchAdSolutions VAFT v227 (MIT).
 // Upstream blob SHA: 4d1cd129a4d9efbcf4b395cc5d16a0e4c022a13d
 // https://github.com/ryanbr/TwitchAdSolutions/blob/master/vaft/vaft-ublock-origin.js
 // MIT License
@@ -62,7 +62,7 @@ smartstrip.js text/javascript
     }
     'use strict';
     const ourTwitchAdSolutionsVersion = 227;// Used to prevent conflicts with outdated versions of the scripts
-    console.log('[SmartStrip] 0.1.3 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
+    console.log('[SmartStrip] 0.1.4 experimental (VAFT base v' + ourTwitchAdSolutionsVersion + ') loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
         console.log('[AD DEBUG] CONFLICT: vaft v' + ourTwitchAdSolutionsVersion + ' skipped — another script already active (v' + window.twitchAdSolutionsVersion + '). Remove duplicate scripts.');
@@ -499,6 +499,7 @@ smartstrip.js text/javascript
                     ${notifyAdComplete.toString()}
                     ${smartstripAllLive.toString()}
                     ${smartstripWithin.toString()}
+                    ${smartstripExpired.toString()}
                     ${smartstripProbe.toString()}
                     ${stripAdSegments.toString()}
                     ${videoCodecFamily.toString()}
@@ -1557,6 +1558,25 @@ smartstrip.js text/javascript
     // Deadline covers both fetch and response-body promises. The original GQL bridge
     // still owns its network request; a late reply cannot commit a backup.
     // AVC: one shared probe round per stream. No synthetic media and no replay.
+    // Limit cleanup to fully expired Twitch ad metadata on an all-live window.
+    function smartstripExpired(text) {
+        if (!hasAdTags(text) || !smartstripAllLive(text) || text.includes('#EXT-X-CUE-')) return text;
+        const lines = text.split(/\r?\n/);
+        const first = lines.findIndex(l=>l.startsWith('#EXTINF:'));
+        const dates = lines.slice(0,first).filter(l=>l.startsWith('#EXT-X-PROGRAM-DATE-TIME:'));
+        if (dates.length !== 1) return text;
+        const start = Date.parse(dates[0].split('TIME:')[1]);
+        if (!Number.isFinite(start)) return text;
+        const kept = [];
+        for (const line of lines) {
+            if (!hasAdTags(line)) { kept.push(line); continue; }
+            if (!line.startsWith('#EXT-X-DATERANGE:') || !line.includes('CLASS="twitch-stitched-ad"')) return text;
+            const w = getDeclaredAdWindow(line);
+            if (w.starts.length !== 1 || Math.max(w.endMs,w.podEndMs)>start || w.endMs<=0) return text;
+            if (/POD-LENGTH="[0-9]+"/.test(line) && !line.includes('POD-LENGTH="1"')) return text;
+        }
+        return kept.join('\n');
+    }
     async function smartstripProbe(si, resolution, main, types, fetcher) {
         if (si.ssRound) {
             const prev = si.ssRound;
@@ -1578,6 +1598,7 @@ smartstrip.js text/javascript
         const queue = candidates.slice(0, active && cache[active] ? 1 : 3);
         let done;
         round.promise = new Promise(resolve => { done = resolve; });
+        const reasons = new Map(queue.map(type=>[type,"pending"]));
         let remaining = queue.length, finished = false, alternate = null;
         const finish = result => {
             if (finished) return;
@@ -1586,7 +1607,7 @@ smartstrip.js text/javascript
             clearTimeout(timer);
             controller.abort();
             if (si.ssRound === round) si.ssRound = null;
-            console.log('[AD DEBUG] SmartStrip 0.1.3 probes=' + queue.length + ' elapsedMs=' + (Date.now()-start) + ' selected=' + (result?.type || 'none') + ' tokens=' + si.BreakTokenFetches);
+            console.log('[AD DEBUG] SmartStrip 0.1.4 probes=' + queue.length + ' elapsedMs=' + (Date.now()-start) + ' selected=' + (result?.type || 'none') + ' tokens=' + si.BreakTokenFetches + ' results=' + [...reasons].map(([t,r])=>t+'='+ (r==='pending' ? (result?'cancelled':'timeout') : r)).join(','));
             done(result);
         };
         const timer = setTimeout(()=>finish(alternate), 2000);
@@ -1603,6 +1624,7 @@ smartstrip.js text/javascript
             seen.set(type, (si.ssOrder = (si.ssOrder || 0)+1));
             let master = cache[type];
             const fresh = !master;
+            let stage = 'token';
             try {
                 if (!master) {
                     si.SmartStripTokenAttempts.set(type,(si.SmartStripTokenAttempts.get(type)||0)+1);
@@ -1623,32 +1645,36 @@ smartstrip.js text/javascript
                     if (target.searchParams.has('play_session_id')) target.searchParams.set('play_session_id',crypto.randomUUID().replaceAll('-',''));
                     const parsed = parseBackupCandidate(type);
                     if (parsed.hasPlatformSuffix) target.searchParams.set('player_type',parsed.playerType);
-                    master = await read(target.href);
+                    stage='master'; master = await read(target.href);
                     if (signal.aborted) return;
                     cache[type] = master;
                 }
-                const variant = getStreamUrlForResolution(master,resolution,si,false);
+                stage='codec'; const variant = getStreamUrlForResolution(master,resolution,si,false);
                 if (!variant) throw Error('no compatible rendition');
-                const raw = absolutizePlaylistUris(await read(variant),variant);
+                stage='playlist'; const raw = absolutizePlaylistUris(await read(variant),variant);
                 if (signal.aborted) return;
                 const tail = EarlyAdRelease && getLiveMarkerAdOver(raw,2).over && earlyReleasePlaylist(raw,2);
-                const media = tail ? tail.text : raw;
+                const media = tail ? tail.text : smartstripExpired(raw);
+                stage='validation';
                 if (hasAdTags(media) || !smartstripAllLive(media)) {
+                    reasons.set(type,smartstripAllLive(media)?'markers':(getHeldAdSegmentUrls(media).length?'nonlive':'unsafe'));
                     (si.LoggedBackupAdsByType ||= new Set()).add(type);
                     if (type===si.ActiveBackupPlayerType) si.ActiveBackupPlayerType=null;
                     return;
                 }
                 const edge = getPlaylistEdgeMs(main), other = getPlaylistEdgeMs(media);
-                if (edge && other && Math.abs(edge-other)>20000) return;
+                if (edge && other && Math.abs(edge-other)>20000) { reasons.set(type,'time-gap'); return; }
                 const seq = x => Number(x.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1]);
                 const end = x => seq(x)+(x.match(/^#EXTINF:/gm)||[]).length;
-                if (seq(media)<seq(main)-10 || end(media)>end(main)+10) return;
+                if (seq(media)<seq(main)-10 || end(media)>end(main)+10) { reasons.set(type,'sequence-gap'); return; }
                 const desc = describeVariant(master,variant);
-                const match = {type,raw,desc,fresh};
+                reasons.set(type,tail?'released':media!==raw?'expired':'clean');
+                const match = {type,raw:tail?raw:media,desc,fresh};
                 if (desc.split(' ')[0]===resolution.Resolution) finish(match);
                 else alternate ||= match;
             } catch {
                 if (!signal.aborted) {
+                    reasons.set(type,stage+'-error');
                     cache[type]=null;
                     si.FailedBackupPlayerTypes.set(type,Date.now());
                     if (type===si.ActiveBackupPlayerType) si.ActiveBackupPlayerType=null;
@@ -3337,7 +3363,7 @@ smartstrip.js text/javascript
             } else if (backupM3u8 && !streamInfo.IsShowingAd) {
                 console.log('[AD DEBUG] Discarded stale backup commit (' + backupPlayerType + ', ' + (Date.now() - backupSearchStart) + 'ms) — break ended during search');
             } else {
-                if (!(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', ')); }
+                if (isEnhanced && !(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found — ads may leak. Tried: ' + playerTypesToTry.join(', ')); }
             }
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
             const stripEnhanced = isEnhanced && streamInfo.ModifiedM3U8;
